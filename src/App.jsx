@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   Container,
   Typography,
@@ -216,6 +216,11 @@ export default function App() {
   const [grid, setGrid] = useState(Array(GRID_SIZE).fill(null).map(() => Array(GRID_SIZE).fill(null)));
   const [selectedCell, setSelectedCell] = useState(null);
   const [solverResult, setSolverResult] = useState(null);
+  // Persists guaranteed safe/bomb indicators across cell edits until board reset or re-analysis
+  const [persistedHints, setPersistedHints] = useState(
+    Array(GRID_SIZE).fill(null).map(() => Array(GRID_SIZE).fill(null))
+  );
+  const containerRef = useRef(null);
 
   const handleTotalChange = (type, index, value) => {
     const num = Math.max(0, Math.min(6, parseInt(value, 10) || 0));
@@ -231,74 +236,171 @@ export default function App() {
     setSolverResult(null);
   };
 
-  const updateCell = (r, c, value) => {
-    const updated = grid.map(row => [...row]);
-    updated[r][c] = value;
-    setGrid(updated);
-    setSolverResult(null);
+  // Find next cell in reading order: prioritizes green (CERTAIN_SAFE) cells first, then gray (unrevealed non-bomb) cells
+  const findNextTargetCell = (currentR, currentC, nextGrid, hints) => {
+    const totalCells = GRID_SIZE * GRID_SIZE;
+    const startIdx = currentR * GRID_SIZE + currentC;
+
+    // Pass 1: Look for next unrevealed green (CERTAIN_SAFE) cell
+    for (let offset = 1; offset <= totalCells; offset++) {
+      const idx = (startIdx + offset) % totalCells;
+      const r = Math.floor(idx / GRID_SIZE);
+      const c = idx % GRID_SIZE;
+      if (nextGrid[r][c] === null && hints[r][c] === 'CERTAIN_SAFE') {
+        return { r, c };
+      }
+    }
+
+    // Pass 2: Look for next unrevealed gray cell (neither a known bomb nor a guaranteed bomb)
+    for (let offset = 1; offset <= totalCells; offset++) {
+      const idx = (startIdx + offset) % totalCells;
+      const r = Math.floor(idx / GRID_SIZE);
+      const c = idx % GRID_SIZE;
+      if (nextGrid[r][c] === null && hints[r][c] !== 'CERTAIN_BOMB') {
+        return { r, c };
+      }
+    }
+
+    return null;
+  };
+
+  const updateCell = (r, c, value, autoAdvance = true) => {
+    const updatedGrid = grid.map(row => [...row]);
+    updatedGrid[r][c] = value;
+    setGrid(updatedGrid);
+
+    // Clear guaranteed indicator only for the edited cell if a concrete value was entered,
+    // while preserving all other guaranteed indicators on the board
+    const updatedHints = persistedHints.map(row => [...row]);
+    if (value !== null) {
+      updatedHints[r][c] = null;
+      setPersistedHints(updatedHints);
+    }
+
+    // Clear only the old best-guess highlight so guaranteed markers stay intact
+    if (solverResult && solverResult.bestCell) {
+      setSolverResult({ ...solverResult, bestCell: null });
+    }
+
+    if (autoAdvance && value !== null) {
+      const nextCell = findNextTargetCell(r, c, updatedGrid, updatedHints);
+      if (nextCell) {
+        setSelectedCell(nextCell);
+      }
+    }
+
+    if (containerRef.current) {
+      containerRef.current.focus();
+    }
   };
 
   const handleKeyDown = (e) => {
+    // Avoid hijacking keyboard input while typing inside row/column total inputs
+    if (e.target && e.target.tagName === 'INPUT') return;
     if (!selectedCell) return;
+
     const { r, c } = selectedCell;
     if (e.key >= '0' && e.key <= '8') {
-      updateCell(r, c, parseInt(e.key, 10));
+      e.preventDefault();
+      updateCell(r, c, parseInt(e.key, 10), true);
     } else if (e.key.toLowerCase() === 'b') {
-      updateCell(r, c, 'B');
+      e.preventDefault();
+      updateCell(r, c, 'B', true);
     } else if (e.key === 'Backspace' || e.key === 'Delete' || e.key === ' ') {
-      updateCell(r, c, null);
+      e.preventDefault();
+      updateCell(r, c, null, false);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      setSelectedCell({ r, c: (c + 1) % GRID_SIZE });
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setSelectedCell({ r, c: (c - 1 + GRID_SIZE) % GRID_SIZE });
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSelectedCell({ r: (r + 1) % GRID_SIZE, c });
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSelectedCell({ r: (r - 1 + GRID_SIZE) % GRID_SIZE, c });
     }
   };
 
   const handleAnalyze = () => {
     const result = analyzeBoard(rowTotals, colTotals, grid);
     setSolverResult(result);
+
+    if (!result.error && result.analysis) {
+      // Merge newly discovered certainties with existing preserved certainties
+      const mergedHints = persistedHints.map((row, r) =>
+        row.map((existingHint, c) => {
+          if (grid[r][c] !== null) return null;
+          return result.analysis[r][c] || existingHint;
+        })
+      );
+      setPersistedHints(mergedHints);
+
+      // Autofocus the first green cell if available, otherwise the best-guess cell
+      const firstGreen = findNextTargetCell(GRID_SIZE - 1, GRID_SIZE - 1, grid, mergedHints);
+      if (firstGreen && mergedHints[firstGreen.r][firstGreen.c] === 'CERTAIN_SAFE') {
+        setSelectedCell(firstGreen);
+      } else if (result.bestCell) {
+        setSelectedCell({ r: result.bestCell.r, c: result.bestCell.c });
+      }
+    }
+
+    if (containerRef.current) {
+      containerRef.current.focus();
+    }
   };
 
   const handleReset = () => {
     setRowTotals(Array(GRID_SIZE).fill(0));
     setColTotals(Array(GRID_SIZE).fill(0));
     setGrid(Array(GRID_SIZE).fill(null).map(() => Array(GRID_SIZE).fill(null)));
-    setSelectedCell(null);
+    setPersistedHints(Array(GRID_SIZE).fill(null).map(() => Array(GRID_SIZE).fill(null)));
+    setSelectedCell({ r: 0, c: 0 });
     setSolverResult(null);
   };
 
   const getCellAppearance = (r, c) => {
     const val = grid[r][c];
-    const isSelected = selectedCell?.r === r && selectedCell?.c === c;
-    const hint = solverResult?.analysis?.[r]?.[c];
-    const isBestGuess = solverResult?.bestCell?.r === r && solverResult?.bestCell?.c === c;
+    const isSelected = selectedCell && selectedCell.r === r && selectedCell.c === c;
+    const hint = persistedHints[r][c];
+    const isBestGuess =
+      solverResult &&
+      solverResult.bestCell &&
+      solverResult.bestCell.r === r &&
+      solverResult.bestCell.c === c;
 
     let bgcolor = '#1e1e1e';
     let borderColor = isSelected ? '#90caf9' : '#444';
     let borderWidth = isSelected ? 3 : 1;
     let content = null;
-    let tooltipText = `Row ${r + 1}, Col ${c + 1}`;
+    let tooltipText = "";
 
     if (val === 'B') {
       bgcolor = '#4a1515';
       content = <BombIcon color="error" />;
-      tooltipText += ' (Known Bomb)';
     } else if (typeof val === 'number') {
       bgcolor = '#2c3e50';
-      content = <Typography variant="h6" fontWeight="bold">{val}</Typography>;
-      tooltipText += ` (Revealed: ${val})`;
+      content = (
+        <Typography variant="h6" fontWeight="bold">
+          {val}
+        </Typography>
+      );
     } else if (hint === 'CERTAIN_SAFE') {
       bgcolor = 'rgba(102, 187, 106, 0.25)';
-      borderColor = '#66bb6a';
-      borderWidth = 2;
+      borderColor = isSelected ? '#90caf9' : '#66bb6a';
+      borderWidth = isSelected ? 3 : 2;
       content = <SafeIcon color="success" fontSize="small" />;
-      tooltipText += ' - 100% SAFE';
     } else if (hint === 'CERTAIN_BOMB') {
       bgcolor = 'rgba(244, 67, 54, 0.25)';
-      borderColor = '#f44336';
-      borderWidth = 2;
+      borderColor = isSelected ? '#90caf9' : '#f44336';
+      borderWidth = isSelected ? 3 : 2;
       content = <BombIcon color="error" fontSize="small" />;
-      tooltipText += ' - 100% BOMB';
     } else if (isBestGuess) {
       bgcolor = 'rgba(255, 167, 38, 0.25)';
-      borderColor = '#ffa726';
-      borderWidth = 2;
+      borderColor = isSelected ? '#90caf9' : '#ffa726';
+      borderWidth = isSelected ? 3 : 2;
       content = <HintIcon color="warning" fontSize="small" />;
       tooltipText += ` - Best Reveal (${solverResult.bestCell.bombProb}% bomb chance)`;
     }
@@ -309,7 +411,13 @@ export default function App() {
   return (
     <ThemeProvider theme={darkTheme}>
       <CssBaseline />
-      <Container maxWidth="sm" sx={{ py: 4 }} onKeyDown={handleKeyDown} tabIndex={0}>
+      <Container
+        maxWidth="sm"
+        sx={{ py: 4, outline: 'none' }}
+        onKeyDown={handleKeyDown}
+        tabIndex={0}
+        ref={containerRef}
+      >
         <Paper elevation={4} sx={{ p: 3, borderRadius: 3 }}>
           <Stack direction="row" justifyContent="space-between" alignItems="center" mb={2}>
             <Typography variant="h5" fontWeight="bold">
@@ -326,44 +434,18 @@ export default function App() {
           </Stack>
 
           <Typography variant="body2" color="text.secondary" mb={3}>
-            1. Set the bomb totals for each row and column.
+            1. Set the bomb totals along the <strong>right</strong> (rows) and <strong>bottom</strong> (columns).
             <br />
-            2. Click a cell and use the palette (or type <strong>0–8</strong>, <strong>B</strong>, or <strong>Backspace</strong>) to enter known tiles.
+            2. Click a cell and use the palette or type <strong>0–8</strong>, <strong>B</strong>, or <strong>Backspace</strong> (auto-advances to the next green/gray cell).
             <br />
-            3. Click <strong>Analyze Board</strong> for your next move.
+            3. Click <strong>Analyze Board</strong> to update deductions.
           </Typography>
 
-          {/* GRID AREA */}
-          <Box display="flex" flexDirection="column" alignItems="center" mb={3}>
-            {/* Column Totals Header */}
-            <Box display="flex" gap={1} mb={1} ml="56px">
-              {colTotals.map((total, cIdx) => (
-                <TextField
-                  key={`col-${cIdx}`}
-                  type="number"
-                  size="small"
-                  value={total}
-                  onChange={(e) => handleTotalChange('col', cIdx, e.target.value)}
-                  inputProps={{ min: 0, max: 6, style: { textAlign: 'center', padding: '6px' } }}
-                  sx={{ width: 48 }}
-                />
-              ))}
-            </Box>
-
-            {/* Rows + Cells */}
+          {/* GRID AREA (6x6 Cells + Right Row Totals + Bottom Column Totals) */}
+          <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', mb: 3 }}>
+            {/* 6 Grid Rows + Right-Side Row Totals */}
             {grid.map((row, rIdx) => (
-              <Box key={`row-${rIdx}`} display="flex" alignItems="center" gap={1} mb={1}>
-                {/* Row Total Input */}
-                <TextField
-                  type="number"
-                  size="small"
-                  value={rowTotals[rIdx]}
-                  onChange={(e) => handleTotalChange('row', rIdx, e.target.value)}
-                  inputProps={{ min: 0, max: 6, style: { textAlign: 'center', padding: '6px' } }}
-                  sx={{ width: 48 }}
-                />
-
-                {/* 6 Grid Cells */}
+              <Box key={`row-${rIdx}`} sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 1 }}>
                 {row.map((_, cIdx) => {
                   const { bgcolor, borderColor, borderWidth, content, tooltipText } = getCellAppearance(rIdx, cIdx);
                   return (
@@ -381,8 +463,8 @@ export default function App() {
                           justifyContent: 'center',
                           cursor: 'pointer',
                           userSelect: 'none',
-                          transition: 'all 0.15s',
-                          '&:hover': { filter: 'brightness(1.2)' }
+                          transition: 'all 0.12s ease',
+                          '&:hover': { filter: 'brightness(1.25)' }
                         }}
                       >
                         {content}
@@ -390,23 +472,60 @@ export default function App() {
                     </Tooltip>
                   );
                 })}
+
+                {/* Right-side Row Total Input */}
+                <TextField
+                  type="number"
+                  size="small"
+                  label={`R${rIdx + 1}`}
+                  value={rowTotals[rIdx]}
+                  onChange={(e) => handleTotalChange('row', rIdx, e.target.value)}
+                  inputProps={{
+                    min: 0,
+                    max: 6,
+                    style: { textAlign: 'center', padding: '8px 2px', fontWeight: 'bold' }
+                  }}
+                  sx={{ width: 54, ml: 0.5 }}
+                />
               </Box>
             ))}
+
+            {/* Bottom Column Totals Row */}
+            <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 0.5 }}>
+              {colTotals.map((total, cIdx) => (
+                <TextField
+                  key={`col-${cIdx}`}
+                  type="number"
+                  size="small"
+                  label={`C${cIdx + 1}`}
+                  value={total}
+                  onChange={(e) => handleTotalChange('col', cIdx, e.target.value)}
+                  inputProps={{
+                    min: 0,
+                    max: 6,
+                    style: { textAlign: 'center', padding: '8px 2px', fontWeight: 'bold' }
+                  }}
+                  sx={{ width: 48 }}
+                />
+              ))}
+              {/* Bottom-right alignment spacer matching Row Total input width */}
+              <Box sx={{ width: 54, ml: 0.5 }} />
+            </Box>
           </Box>
 
           {/* CELL VALUE PALETTE */}
           <Paper variant="outlined" sx={{ p: 1.5, mb: 3, bgcolor: 'background.default' }}>
-            <Typography variant="caption" color="text.secondary" display="block" mb={1} textAlign="center">
+            <Typography variant="caption" color="text.secondary" display="block" mb={1}>
               {selectedCell
                 ? `Editing Cell (Row ${selectedCell.r + 1}, Col ${selectedCell.c + 1})`
                 : 'Select a cell above to set its revealed value'}
             </Typography>
-            <Stack direction="row" spacing={0.5} justifyContent="center" flexWrap="wrap" useFlexGap>
+            <Stack direction="row" spacing={0.75} flexWrap="wrap" useFlexGap>
               <Button
                 size="small"
                 variant="outlined"
                 disabled={!selectedCell}
-                onClick={() => updateCell(selectedCell.r, selectedCell.c, null)}
+                onClick={() => updateCell(selectedCell.r, selectedCell.c, null, false)}
               >
                 Unknown
               </Button>
@@ -415,7 +534,7 @@ export default function App() {
                 variant="outlined"
                 color="error"
                 disabled={!selectedCell}
-                onClick={() => updateCell(selectedCell.r, selectedCell.c, 'B')}
+                onClick={() => updateCell(selectedCell.r, selectedCell.c, 'B', true)}
               >
                 Bomb
               </Button>
@@ -426,7 +545,7 @@ export default function App() {
                   variant="contained"
                   color="primary"
                   disabled={!selectedCell}
-                  onClick={() => updateCell(selectedCell.r, selectedCell.c, num)}
+                  onClick={() => updateCell(selectedCell.r, selectedCell.c, num, true)}
                   sx={{ minWidth: 34 }}
                 >
                   {num}
@@ -448,28 +567,25 @@ export default function App() {
           </Button>
 
           {/* RESULTS & GUIDANCE FEEDBACK */}
-          {solverResult?.error && (
+          {solverResult && solverResult.error && (
             <Alert severity="error" sx={{ mb: 2 }}>
               {solverResult.error}
             </Alert>
           )}
 
           {solverResult && !solverResult.error && (
-            <Box>
+            <Box sx={{ mt: 2 }}>
               {solverResult.foundCertainty ? (
                 <Alert severity="success" sx={{ mb: 2 }}>
-                  <strong>Guaranteed Moves Found!</strong> Follow the highlighted cells on the board:
-                  <Stack direction="row" spacing={1} mt={1} flexWrap="wrap" useFlexGap>
-                    <Chip icon={<SafeIcon />} label="Green = 100% Safe" color="success" size="small" variant="outlined" />
-                    <Chip icon={<BombIcon />} label="Red = 100% Bomb" color="error" size="small" variant="outlined" />
-                  </Stack>
+                  <strong>Guaranteed moves found!</strong> Green cells are 100% Safe; Red cells are 100% Bombs.
                 </Alert>
               ) : solverResult.bestCell ? (
                 <Alert severity="warning" sx={{ mb: 2 }}>
-                  <strong>No 100% certain moves available.</strong>
-                  <br />
-                  Reveal <strong>Row {solverResult.bestCell.r + 1}, Column {solverResult.bestCell.c + 1}</strong> (highlighted in orange). It has a{' '}
-                  <strong>{solverResult.bestCell.bombProb}%</strong> chance of being a bomb and eliminates the most uncertainty.
+                  <strong>No 100% certain moves available.</strong> Reveal{' '}
+                  <strong>
+                    Row {solverResult.bestCell.r + 1}, Col {solverResult.bestCell.c + 1}
+                  </strong>{' '}
+                  ({solverResult.bestCell.bombProb}% bomb probability — eliminates the most uncertainty).
                 </Alert>
               ) : (
                 <Alert severity="info" sx={{ mb: 2 }}>
@@ -477,10 +593,16 @@ export default function App() {
                 </Alert>
               )}
 
-              <Typography variant="caption" color="text.secondary" display="block" textAlign="right">
-                Valid board permutations evaluated: {solverResult.totalValidBoards.toLocaleString()}
-                {solverResult.capped && '+ (capped for speed)'}
-              </Typography>
+              <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap>
+                <Chip icon={<SafeIcon />} label="100% Safe" color="success" variant="outlined" size="small" />
+                <Chip icon={<BombIcon />} label="100% Bomb" color="error" variant="outlined" size="small" />
+                <Chip icon={<HintIcon />} label="Best Guess" color="warning" variant="outlined" size="small" />
+                <Chip
+                  label={`Valid Boards: ${solverResult.totalValidBoards}${solverResult.capped ? '+' : ''}`}
+                  variant="outlined"
+                  size="small"
+                />
+              </Stack>
             </Box>
           )}
         </Paper>
